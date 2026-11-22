@@ -100,14 +100,14 @@ class TrainingPerformance:
         if self.enabled and self.benchmark_seed is not None:
             self.work[-1]['rollout_frames'] = model._last_generated_frames
 
-    def finish(self, step, generator_updated):
+    def finish(self, step, generator_updated, critic_samples_per_rank):
         if not self.enabled:
             return {}
         torch.cuda.synchronize(self.device)
         elapsed = time.perf_counter() - self.started
         rows = self._gather([elapsed, torch.cuda.max_memory_allocated(self.device),
                              torch.cuda.max_memory_reserved(self.device)])
-        metrics = summarize_ranks(rows, self.batch_size, generator_updated)
+        metrics = summarize_ranks(rows, critic_samples_per_rank * self.world, generator_updated)
         if self.benchmark_seed is not None:
             with (self.output / f'performance_work_rank_{self.rank:02d}.jsonl').open(
                     'a', encoding='utf-8') as stream:

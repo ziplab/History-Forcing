@@ -235,6 +235,19 @@ class TrainingDataIterator:
     def __iter__(self):
         return self
 
+    def samples_in_next_batches(self, count):
+        """Count samples without fetching batches or advancing the sampler."""
+        loader = self.loader
+        batch_size = loader.batch_size
+        tail_size = len(loader.sampler) % batch_size
+        if loader.drop_last or not tail_size:
+            return count * batch_size
+
+        batches_per_epoch = len(loader)
+        tails = ((self.batch_index + count) // batches_per_epoch
+                 - self.batch_index // batches_per_epoch)
+        return count * batch_size - tails * (batch_size - tail_size)
+
     def _start_epoch(self):
         sampler = self.loader.sampler
         if hasattr(sampler, "set_epoch"):

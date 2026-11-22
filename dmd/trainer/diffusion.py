@@ -127,6 +127,7 @@ class Trainer:
                 f"image_or_video_shape {expected_shape}"
             )
         self.dataloader = TrainingDataIterator(dataloader)
+        self.negative_prompt_embeds = None
 
         ##############################################################################################################
         # 6. Set up EMA parameter containers
@@ -186,11 +187,8 @@ class Trainer:
     def save(self):
         self.checkpoint.save(self)
 
-    def _forward_backward(self, batch, accum_steps, is_last_micro):
-        """Forward + backward for ONE micro-batch. Scales the loss by 1/accum_steps
-        so gradients accumulated over accum_steps micro-batches average (not sum)
-        to one effective global batch. Gradients synchronize each micro-batch.
-        Returns the scaled loss for logging."""
+    def _forward_backward(self, batch, loss_divisor):
+        """Backpropagate this microbatch's share of the update's sample mean."""
 
         text_prompts = batch["prompts"]
         if not self.config.load_raw_video:  # precomputed latent
@@ -212,14 +210,12 @@ class Trainer:
         with torch.no_grad():
             conditional_dict = self.model.text_encoder(
                 text_prompts=text_prompts)
-            if not getattr(self, "unconditional_dict", None):
-                unconditional_dict = self.model.text_encoder(
-                    text_prompts=[self.config.negative_prompt] * batch_size)
-                unconditional_dict = {k: v.detach()
-                                      for k, v in unconditional_dict.items()}
-                self.unconditional_dict = unconditional_dict  # cache the unconditional_dict
-            else:
-                unconditional_dict = self.unconditional_dict
+            if self.negative_prompt_embeds is None:
+                self.negative_prompt_embeds = self.model.text_encoder(
+                    text_prompts=[self.config.negative_prompt])["prompt_embeds"].detach()
+            unconditional_dict = {
+                "prompt_embeds": self.negative_prompt_embeds.expand(batch_size, -1, -1),
+            }
 
         generator_loss, log_dict = self.model.generator_loss(
             image_or_video_shape=image_or_video_shape,
@@ -229,9 +225,8 @@ class Trainer:
             initial_latent=image_latent
         )
 
-        # Scale so accum_steps micro-batches average to one global-batch update.
-        if accum_steps > 1:
-            generator_loss = generator_loss / accum_steps
+        if loss_divisor != 1:
+            generator_loss = generator_loss / loss_divisor
         generator_loss.backward()
         return generator_loss
 
@@ -243,13 +238,12 @@ class Trainer:
 
         accum_steps = self.accum_steps
         self.generator_optimizer.zero_grad()
-        generator_loss = None
         mean_loss = torch.zeros((), device=self.device)
-        for i in range(accum_steps):
+        update_samples = self.dataloader.samples_in_next_batches(accum_steps)
+        for _ in range(accum_steps):
             batch = next(self.dataloader)
             generator_loss = self._forward_backward(
-                batch, accum_steps=accum_steps,
-                is_last_micro=(i == accum_steps - 1))
+                batch, loss_divisor=update_samples / len(batch["prompts"]))
             mean_loss += generator_loss.detach()
 
         # Clip once after all micro-batches are summed, then a single opt step.

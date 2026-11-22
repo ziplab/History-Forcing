@@ -169,6 +169,7 @@ class Trainer:
         if dist.get_rank() == 0:
             print("DATASET SIZE %d" % len(dataset))
         self.dataloader = TrainingDataIterator(dataloader)
+        self.negative_prompt_embeds = None
 
         ##############################################################################################################
         # 6. Set up EMA parameter containers
@@ -331,7 +332,7 @@ class Trainer:
                 wandb.log(video_logs, step=self.step)
 
     def fwdbwd_one_step(self, batch, train_generator, clean_latent=None,
-                        accum_steps=1, is_last_micro=True):
+                        loss_divisor=1, is_last_micro=True):
         self.model.eval()  # prevent any randomness (e.g. dropout)
 
         if self.step % 20 == 0:
@@ -352,14 +353,12 @@ class Trainer:
             conditional_dict = self.model.text_encoder(
                 text_prompts=text_prompts)
 
-            if not getattr(self, "unconditional_dict", None):
-                unconditional_dict = self.model.text_encoder(
-                    text_prompts=[self.config.negative_prompt] * batch_size)
-                unconditional_dict = {k: v.detach()
-                                      for k, v in unconditional_dict.items()}
-                self.unconditional_dict = unconditional_dict  # cache the unconditional_dict
-            else:
-                unconditional_dict = self.unconditional_dict
+            if self.negative_prompt_embeds is None:
+                self.negative_prompt_embeds = self.model.text_encoder(
+                    text_prompts=[self.config.negative_prompt])["prompt_embeds"].detach()
+            unconditional_dict = {
+                "prompt_embeds": self.negative_prompt_embeds.expand(batch_size, -1, -1),
+            }
 
         if train_generator:
             generator_loss, generator_log_dict = self.model.generator_loss(
@@ -370,11 +369,10 @@ class Trainer:
                 initial_latent=image_latent if self.config.i2v else None
             )
 
-            # Scale the loss so that gradients accumulated over `accum_steps`
-            # micro-batches average (not sum) to one effective batch update.
+            # Each sample contributes equally even when a microbatch is a tail.
             unscaled_generator_loss = generator_loss.detach()
-            if accum_steps > 1:
-                generator_loss = generator_loss / accum_steps
+            if loss_divisor != 1:
+                generator_loss = generator_loss / loss_divisor
             generator_loss.backward()
 
             # Clip only after the final micro-batch, once all gradients are summed.
@@ -399,8 +397,8 @@ class Trainer:
         )
 
         unscaled_critic_loss = critic_loss.detach()
-        if accum_steps > 1:
-            critic_loss = critic_loss / accum_steps
+        if loss_divisor != 1:
+            critic_loss = critic_loss / loss_divisor
         critic_loss.backward()
 
         critic_grad_norm = torch.zeros([], device=self.device)
@@ -422,8 +420,7 @@ class Trainer:
         while max_steps is None or self.step < int(max_steps):
             self.performance.start()
             TRAIN_GENERATOR = self.step % self.config.dfake_gen_update_ratio == 0
-            # Number of micro-batches to accumulate before each optimizer step.
-            # global_batch = world_size * batch_size * accum_steps.
+            # Every rank has the same microbatch sizes, including any epoch tail.
             accum_steps = int(getattr(self.config, "gradient_accumulate", 1) or 1)
             metric_names = ("generator_loss", "dmdtrain_gradient_norm", "history_grad_norm",
                             "bi_grad_norm", "critic_loss") if TRAIN_GENERATOR else ("critic_loss",)
@@ -432,13 +429,14 @@ class Trainer:
             # Train the generator
             if TRAIN_GENERATOR:
                 self.generator_optimizer.zero_grad(set_to_none=True)
+                generator_samples = self.dataloader.samples_in_next_batches(accum_steps)
 
                 for i in range(accum_steps):
                     batch = next(self.dataloader)
                     self.performance.begin_microbatch(self.step, True, i, batch['prompts'])
                     generator_log_dict = self.fwdbwd_one_step(
                         batch, True,
-                        accum_steps=accum_steps,
+                        loss_divisor=generator_samples / len(batch["prompts"]),
                         is_last_micro=(i == accum_steps - 1),
                     )
                     self.performance.end_microbatch(self.model)
@@ -450,12 +448,13 @@ class Trainer:
 
             # Train the critic
             self.critic_optimizer.zero_grad(set_to_none=True)
+            critic_samples = self.dataloader.samples_in_next_batches(accum_steps)
             for i in range(accum_steps):
                 batch = next(self.dataloader)
                 self.performance.begin_microbatch(self.step, False, i, batch['prompts'])
                 critic_log_dict = self.fwdbwd_one_step(
                     batch, False,
-                    accum_steps=accum_steps,
+                    loss_divisor=critic_samples / len(batch["prompts"]),
                     is_last_micro=(i == accum_steps - 1),
                 )
                 self.performance.end_microbatch(self.model)
@@ -471,7 +470,7 @@ class Trainer:
                     (self.generator_ema is None) and (self.config.ema_weight > 0):
                 self.generator_ema = EMA_FSDP(self.model.generator, decay=self.config.ema_weight)
 
-            performance_metrics = self.performance.finish(self.step, TRAIN_GENERATOR)
+            performance_metrics = self.performance.finish(self.step, TRAIN_GENERATOR, critic_samples)
 
             # Generate full-length previews at the configured interval.
             vis_iters = int(getattr(self.config, "vis_iters", 0) or 0)

@@ -292,7 +292,11 @@ class DMD(SelfForcingModel):
                 student_full_latent, noisy_image_or_video, timestep, conditional_dict,
                 active_mask=active_mask)
             if active_mask is not None:
-                history_delta = history_delta * active_mask.float().view(-1, 1, 1, 1, 1)
+                history_mask = active_mask.view(-1, 1, 1, 1, 1)
+                history_delta = history_delta * history_mask.float()
+                if active_mask.numel() > 1:
+                    # Inactive rows may share a teacher forward with active rows.
+                    history_delta.masked_fill_(~history_mask, 0)
 
         #   grad = (pred_fake - pred_real) / n_dmd,   n_dmd = E|x0 - pred_real|
         dims = [1, 2, 3, 4]
@@ -543,7 +547,7 @@ class DMD(SelfForcingModel):
                 x0=pred_fake_image.flatten(0, 1),
                 xt=noisy_generated_image.flatten(0, 1),
                 timestep=critic_timestep.flatten(0, 1)
-            ).unflatten(0, image_or_video_shape[:2])
+            )
 
         denoising_loss = self.denoising_loss_func(
             x=generated_image.flatten(0, 1),

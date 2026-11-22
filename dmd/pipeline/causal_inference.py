@@ -110,6 +110,15 @@ class CausalInferencePipeline(torch.nn.Module):
                 It is normalized to be in the range [0, 1].
         """
         batch_size, num_frames, num_channels, height, width = noise.shape
+        if isinstance(text_prompts, str):
+            text_prompts = [text_prompts]
+        if len(text_prompts) != batch_size:
+            raise ValueError("text_prompts must contain one prompt per noise batch item")
+        if initial_latent is not None and (
+            initial_latent.ndim != noise.ndim or initial_latent.shape[0] != batch_size
+            or initial_latent.shape[2:] != noise.shape[2:]
+        ):
+            raise ValueError("initial_latent must match the noise batch, channel, height, and width dimensions")
         if rng_batch_size is None:
             rng_batch_size = batch_size
         if not isinstance(rng_batch_size, int) or rng_batch_size < batch_size:

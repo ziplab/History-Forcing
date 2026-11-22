@@ -246,9 +246,24 @@ class WanDiffusionWrapper(torch.nn.Module):
         history_request: Optional[dict] = None,
     ) -> torch.Tensor:
         prompt_embeds = conditional_dict["prompt_embeds"]
+        batch_size, num_frames, _, height, width = noisy_image_or_video.shape
+        if len(prompt_embeds) != batch_size:
+            raise ValueError(
+                f"Expected {batch_size} text conditioning entries, got {len(prompt_embeds)}"
+            )
+        conversion_timestep = timestep
+        if timestep.shape != noisy_image_or_video.shape[:2]:
+            if timestep.shape != (batch_size, 1):
+                raise ValueError(
+                    f"Expected timestep shape ({batch_size}, {num_frames}) or ({batch_size}, 1), "
+                    f"got {tuple(timestep.shape)}"
+                )
+            # Keep the model time embeddings and the single-sample sigma broadcast.
+            if batch_size > 1:
+                conversion_timestep = timestep.expand(-1, num_frames)
+        conversion_timestep = conversion_timestep.flatten(0, 1)
 
         patch_h, patch_w = self.model.patch_size[1:]
-        _, num_frames, _, height, width = noisy_image_or_video.shape
         actual_frame_seq = ((height + patch_h - 1) // patch_h) * (
             (width + patch_w - 1) // patch_w
         )
@@ -283,7 +298,7 @@ class WanDiffusionWrapper(torch.nn.Module):
                 predictions.append(self._convert_flow_pred_to_x0(
                     flow_pred=flow.flatten(0, 1),
                     xt=noisy_image_or_video.flatten(0, 1),
-                    timestep=timestep.flatten(0, 1),
+                    timestep=conversion_timestep,
                 ).unflatten(0, flow.shape[:2]))
             return None, predictions[0] - predictions[1]
 
@@ -333,7 +348,7 @@ class WanDiffusionWrapper(torch.nn.Module):
         pred_x0 = self._convert_flow_pred_to_x0(
             flow_pred=flow_pred.flatten(0, 1),
             xt=noisy_image_or_video.flatten(0, 1),
-            timestep=timestep.flatten(0, 1)
+            timestep=conversion_timestep
         ).unflatten(0, flow_pred.shape[:2])
 
         if logits is not None:

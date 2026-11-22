@@ -75,6 +75,15 @@ class CausalDiffusionInferencePipeline(torch.nn.Module):
                 (batch_size, num_frames, num_channels, height, width). It is normalized to be in the range [0, 1].
         """
         batch_size, num_frames, num_channels, height, width = noise.shape
+        if isinstance(text_prompts, str):
+            text_prompts = [text_prompts]
+        if len(text_prompts) != batch_size:
+            raise ValueError("text_prompts must contain one prompt per noise batch item")
+        if initial_latent is not None and (
+            initial_latent.ndim != noise.ndim or initial_latent.shape[0] != batch_size
+            or initial_latent.shape[2:] != noise.shape[2:]
+        ):
+            raise ValueError("initial_latent must match the noise batch, channel, height, and width dimensions")
         if not self.independent_first_frame or (self.independent_first_frame and initial_latent is not None):
             # If the first frame is independent and the first frame is provided, then the number of frames in the
             # noise should still be a multiple of num_frame_per_block
@@ -99,7 +108,15 @@ class CausalDiffusionInferencePipeline(torch.nn.Module):
             dtype=noise.dtype
         )
 
-        if self.kv_cache_pos is None:
+        caches = (self.kv_cache_pos, self.kv_cache_neg, self.crossattn_cache_pos, self.crossattn_cache_neg)
+        if any(
+            cache is None or cache[0]["k"].shape[0] != batch_size
+            or cache[0]["k"].dtype != noise.dtype or cache[0]["k"].device != noise.device
+            for cache in caches
+        ):
+            self.kv_cache_pos = self.kv_cache_neg = None
+            self.crossattn_cache_pos = self.crossattn_cache_neg = None
+            del caches
             self._initialize_kv_cache(
                 batch_size=batch_size,
                 dtype=noise.dtype,

@@ -74,6 +74,8 @@ class SelfForcingTrainingPipeline:
             **conditional_dict
     ) -> torch.Tensor:
         batch_size, num_frames, num_channels, height, width = noise.shape
+        if initial_latent is not None and initial_latent.shape != (batch_size, 1, num_channels, height, width):
+            raise ValueError("initial_latent must have shape [B, 1, C, H, W] with the noise batch and latent dimensions")
         if not self.independent_first_frame or (self.independent_first_frame and initial_latent is not None):
             # If the first frame is independent and the first frame is provided, then the number of frames in the
             # noise should still be a multiple of num_frame_per_block
@@ -229,8 +231,7 @@ class SelfForcingTrainingPipeline:
             denoised_pred = self.scheduler.add_noise(
                 denoised_pred.flatten(0, 1),
                 torch.randn_like(denoised_pred.flatten(0, 1)),
-                context_timestep * torch.ones(
-                    [batch_size * current_num_frames], device=noise.device, dtype=torch.long)
+                context_timestep
             ).unflatten(0, denoised_pred.shape[:2])
             with torch.no_grad():
                 self.generator(
